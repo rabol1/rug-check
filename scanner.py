@@ -1,0 +1,321 @@
+"""
+scanner.py  -  Phase 2 of the memecoin scanner
+==============================================
+
+Runs 24/7 on your server. It:
+  1. Listens for pump.fun "graduations" (a coin filling its bonding curve and
+     moving to a real DEX) via PumpPortal's free live feed.
+  2. Waits a few minutes, then rug-checks each one with rug_check.py.
+  3. Scores its momentum (buy pressure, volume, price direction).
+  4. Sends a Telegram alert for coins that pass both filters.
+  5. Logs every coin it checked to checked.csv (used for paper trading later).
+
+Commands:
+    python scanner.py                 # run the scanner
+    python scanner.py --find-chat-id  # one-off: find your Telegram chat id
+    python scanner.py --test-alert    # one-off: send yourself a test message
+
+Settings live in the .env file next to this script (see README). Nothing here
+can buy, sell or touch a wallet. Just for fun, not financial advice.
+"""
+
+import asyncio
+import csv
+import html
+import json
+import os
+import sys
+import time
+from datetime import datetime, timezone
+
+import requests
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+# ---------------------------------------------------------------------------
+# Settings (from .env, with sensible defaults)
+# ---------------------------------------------------------------------------
+
+def load_env(path=os.path.join(HERE, ".env")):
+    """Read KEY=value lines from .env into the environment."""
+    if not os.path.exists(path):
+        return
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+load_env()
+import rug_check as rc  # noqa: E402  (imported after .env so it sees SOLANA_RPC_URL)
+
+
+def setting(name, default, cast=str):
+    value = os.environ.get(name)
+    return cast(value) if value not in (None, "") else default
+
+
+BOT_TOKEN = setting("TELEGRAM_BOT_TOKEN", "")
+CHAT_ID = setting("TELEGRAM_CHAT_ID", "")
+CHECKER_URL = setting("CHECKER_URL", "https://rabol1.github.io/rug-check/")
+PUMPPORTAL_KEY = setting("PUMPPORTAL_API_KEY", "")
+
+MAX_RUG_SCORE = setting("MAX_RUG_SCORE", 30, int)          # alert only if rug score <= this
+MIN_MOMENTUM = setting("MIN_MOMENTUM", 50, int)            # ...and momentum >= this
+MIN_LIQUIDITY_USD = setting("MIN_LIQUIDITY_USD", 15000, float)
+CHECK_DELAYS = [int(x) for x in setting("CHECK_DELAYS_SECONDS", "180,900").split(",")]
+SUMMARY_EVERY_HOURS = setting("SUMMARY_EVERY_HOURS", 24, float)
+
+FEED_URL = "wss://pumpportal.fun/api/data" + (f"?api-key={PUMPPORTAL_KEY}" if PUMPPORTAL_KEY else "")
+LOG_FILE = os.path.join(HERE, "checked.csv")
+
+
+def log(msg):
+    print(f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S} {msg}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Telegram
+# ---------------------------------------------------------------------------
+
+def telegram(method, **params):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    response = requests.post(url, json=params, timeout=15)
+    data = response.json()
+    if not data.get("ok"):
+        raise RuntimeError(f"Telegram said: {data.get('description')}")
+    return data["result"]
+
+
+def send(text):
+    if not (BOT_TOKEN and CHAT_ID):
+        log("Telegram not set up yet; would have sent:\n" + text)
+        return
+    try:
+        telegram("sendMessage", chat_id=CHAT_ID, text=text, parse_mode="HTML",
+                 disable_web_page_preview=True)
+    except Exception as error:  # never let a Telegram hiccup stop the scanner
+        log(f"Telegram send failed: {error}")
+
+
+def find_chat_id():
+    if not BOT_TOKEN:
+        print("Add TELEGRAM_BOT_TOKEN to .env first.")
+        return None
+    updates = telegram("getUpdates")
+    chats = {u["message"]["chat"]["id"] for u in updates if "message" in u}
+    if not chats:
+        print("No messages found. Open your bot in Telegram, press Start (or send it 'hi'), then try again.")
+        return None
+    chat_id = sorted(chats)[-1]
+    print(f"Your chat id is: {chat_id}")
+    return chat_id
+
+
+# ---------------------------------------------------------------------------
+# Momentum: is there real buying happening right now?
+# ---------------------------------------------------------------------------
+
+def momentum(pair):
+    """Score 0-100 from the last 5 minutes / hour of trading, with reasons."""
+    if not pair:
+        return 0, ["no market data yet"]
+    txns = pair.get("txns") or {}
+    m5 = txns.get("m5") or {}
+    buys, sells = m5.get("buys", 0), m5.get("sells", 0)
+    liquidity = (pair.get("liquidity") or {}).get("usd") or 0
+    vol5 = (pair.get("volume") or {}).get("m5") or 0
+    change = pair.get("priceChange") or {}
+    ch5, ch1h = change.get("m5") or 0, change.get("h1") or 0
+
+    score, why = 0, []
+    ratio = buys / max(sells, 1)
+    if ratio >= 2:
+        score += 30
+    elif ratio >= 1.5:
+        score += 20
+    elif ratio >= 1.2:
+        score += 10
+    why.append(f"5m: {buys} buys / {sells} sells")
+
+    turnover = vol5 / liquidity if liquidity else 0
+    if turnover >= 0.5:
+        score += 25
+    elif turnover >= 0.2:
+        score += 15
+    elif turnover >= 0.1:
+        score += 5
+    why.append(f"5m volume ${vol5:,.0f}")
+
+    if ch5 > 10:
+        score += 20
+    elif ch5 > 0:
+        score += 10
+    if ch1h > 0:
+        score += 10
+    why.append(f"price 5m {ch5:+.0f}%, 1h {ch1h:+.0f}%")
+
+    trades = buys + sells
+    if trades >= 100:
+        score += 15
+    elif trades >= 40:
+        score += 8
+    return min(score, 100), why
+
+
+# ---------------------------------------------------------------------------
+# Checking one coin
+# ---------------------------------------------------------------------------
+
+def evaluate(mint):
+    """Rug-check + momentum. Blocking (network calls), so run it in a thread."""
+    data = rc.fetch_all(mint)
+    data["mint"] = mint
+    report = rc.analyse(data)
+    pair = rc.best_pair(data["dex"], mint)
+    mom, mom_why = momentum(pair)
+    return report, pair, mom, mom_why
+
+
+def passes(report, pair, mom):
+    liquidity = ((pair or {}).get("liquidity") or {}).get("usd") or 0
+    return report.score <= MAX_RUG_SCORE and mom >= MIN_MOMENTUM and liquidity >= MIN_LIQUIDITY_USD
+
+
+def format_alert(mint, name, symbol, report, pair, mom, mom_why):
+    liq = (pair.get("liquidity") or {}).get("usd") or 0
+    mcap = pair.get("marketCap") or pair.get("fdv") or 0
+    flags = [m for level, _, m in report.findings if level in ("CRITICAL", "WARNING")][:3]
+    lines = [
+        f"🚀 <b>{html.escape(name or '?')} (${html.escape(symbol or '?')})</b> graduated",
+        f"Rug risk: <b>{report.score}/100</b>  ·  Momentum: <b>{mom}/100</b>",
+        f"Mcap ${mcap:,.0f}  ·  Liquidity ${liq:,.0f}",
+        "· " + html.escape(" · ".join(mom_why)),
+    ]
+    if flags:
+        lines.append("⚠️ " + html.escape(" | ".join(flags)))
+    lines += [
+        "",
+        f'<a href="{CHECKER_URL}?t={mint}">Full rug check</a>  ·  <a href="{html.escape(pair.get("url") or "")}">Chart</a>',
+        f"<code>{mint}</code>",
+        "<i>Paper-trade first. Max $100 a trade.</i>",
+    ]
+    return "\n".join(lines)
+
+
+def log_row(mint, symbol, stage, report, pair, mom, alerted):
+    new = not os.path.exists(LOG_FILE)
+    with open(LOG_FILE, "a", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["time_utc", "mint", "symbol", "check_after_s", "rug_score", "momentum",
+                        "price_usd", "liquidity_usd", "mcap_usd", "alerted"])
+        p = pair or {}
+        w.writerow([datetime.now(timezone.utc).isoformat(timespec="seconds"), mint, symbol, stage,
+                    report.score if report else "", mom, p.get("priceUsd", ""),
+                    (p.get("liquidity") or {}).get("usd", ""), p.get("marketCap") or p.get("fdv") or "",
+                    int(alerted)])
+
+
+# ---------------------------------------------------------------------------
+# The main loop
+# ---------------------------------------------------------------------------
+
+class Scanner:
+    def __init__(self):
+        self.alerted = set()
+        self.queued = set()
+        self.stats = {"graduations": 0, "checked": 0, "alerts": 0, "errors": 0}
+        self.last_summary = time.time()
+
+    async def handle(self, msg):
+        """Called for every message from the live feed."""
+        mint = msg.get("mint")
+        if not mint or not rc.is_valid_address(mint):
+            return  # subscription confirmations etc.
+        tx = (msg.get("txType") or "").lower()
+        if tx and tx not in ("migrate", "migration"):
+            return
+        if mint in self.queued:
+            return
+        self.queued.add(mint)
+        self.stats["graduations"] += 1
+        log(f"Graduated: {msg.get('symbol') or ''} {mint}")
+        asyncio.create_task(self.follow(mint, msg.get("name"), msg.get("symbol")))
+
+    async def follow(self, mint, name, symbol):
+        """Check a coin at each delay; alert the first time it passes."""
+        waited = 0
+        for delay in CHECK_DELAYS:
+            await asyncio.sleep(delay - waited)
+            waited = delay
+            try:
+                report, pair, mom, mom_why = await asyncio.to_thread(evaluate, mint)
+            except Exception as error:
+                self.stats["errors"] += 1
+                log(f"Check failed for {mint}: {error}")
+                continue
+            self.stats["checked"] += 1
+            if pair and not symbol:
+                base = pair.get("baseToken") or {}
+                name, symbol = base.get("name"), base.get("symbol")
+            ok = passes(report, pair, mom) and mint not in self.alerted
+            log_row(mint, symbol, delay, report, pair, mom, ok)
+            log(f"  {symbol or mint[:6]} after {delay}s: rug {report.score}, momentum {mom}{' -> ALERT' if ok else ''}")
+            if ok:
+                self.alerted.add(mint)
+                self.stats["alerts"] += 1
+                send(format_alert(mint, name, symbol, report, pair, mom, mom_why))
+                return
+            if report.score >= 75:
+                return  # clearly a scam: don't waste another check
+        self.queued.discard(mint)
+
+    def maybe_summary(self):
+        if time.time() - self.last_summary >= SUMMARY_EVERY_HOURS * 3600:
+            s = self.stats
+            send(f"📊 Still running. Last {SUMMARY_EVERY_HOURS:g}h: {s['graduations']} graduations, "
+                 f"{s['checked']} checks, {s['alerts']} alerts, {s['errors']} errors.")
+            self.stats = {k: 0 for k in s}
+            self.last_summary = time.time()
+
+    async def run(self):
+        import websockets
+        send("✅ Scanner started. Watching pump.fun graduations.")
+        backoff = 5
+        while True:
+            try:
+                async with websockets.connect(FEED_URL, ping_interval=20, ping_timeout=20) as ws:
+                    await ws.send(json.dumps({"method": "subscribeMigration"}))
+                    log("Connected to PumpPortal, listening for graduations")
+                    backoff = 5
+                    async for raw in ws:
+                        try:
+                            msg = json.loads(raw)
+                        except ValueError:
+                            continue
+                        if isinstance(msg, dict):
+                            await self.handle(msg)
+                        self.maybe_summary()
+            except Exception as error:
+                log(f"Feed disconnected ({error}); reconnecting in {backoff}s")
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 300)  # one connection only, back off politely
+
+
+def main():
+    if "--find-chat-id" in sys.argv:
+        find_chat_id()
+    elif "--test-alert" in sys.argv:
+        send("👋 Test alert from your memecoin scanner. If you can read this, alerts work.")
+        print("Sent (check Telegram)." if BOT_TOKEN and CHAT_ID else "Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env first.")
+    else:
+        log(f"Filters: rug <= {MAX_RUG_SCORE}, momentum >= {MIN_MOMENTUM}, liquidity >= ${MIN_LIQUIDITY_USD:,.0f}, checks at {CHECK_DELAYS}s")
+        asyncio.run(Scanner().run())
+
+
+if __name__ == "__main__":
+    main()
