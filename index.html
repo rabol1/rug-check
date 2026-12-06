@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#111418">
+<title>Rug Check</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f6f6f3,#111418);--card:light-dark(#fff,#1a1f25);--ink:light-dark(#15181c,#eef0f2);--mute:light-dark(#5f6670,#9aa3ad);--line:light-dark(#e3e3de,#2a313a);--red:light-dark(#c8201a,#ff5a50);--amb:light-dark(#a86200,#f2a93b);--grn:light-dark(#1d7a47,#4cc98a);--acc:light-dark(#15181c,#eef0f2)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:640px;margin:0 auto;padding:max(20px,env(safe-area-inset-top)) 16px 40px}
+h1{font-size:28px;line-height:1.1;margin:8px 0 4px}
+.sub{color:var(--mute);margin:0 0 18px;font-size:15px}
+form{display:flex;flex-direction:column;gap:10px}
+input{font:16px ui-monospace,SFMono-Regular,Menlo,monospace;width:100%;padding:14px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+button{font:600 17px system-ui,sans-serif;min-height:50px;border:0;border-radius:12px;background:var(--acc);color:var(--bg);cursor:pointer}
+button:disabled{opacity:.5}
+button.ghost{background:none;color:var(--mute);min-height:44px;font-size:15px;border:1px solid var(--line)}
+:focus-visible{outline:3px solid var(--amb);outline-offset:2px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px;margin-top:16px}
+.err{border-color:var(--red);color:var(--red)}
+.score{display:flex;align-items:center;gap:18px}
+.num{font:800 56px/1 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.num small{font-size:20px;color:var(--mute);font-weight:600}
+.verdict{font-size:20px;font-weight:700}
+.bar{height:10px;border-radius:6px;background:var(--line);overflow:hidden;margin-top:14px}
+.bar i{display:block;height:100%;border-radius:6px;transition:width .6s}
+ul{list-style:none;padding:0;margin:0}
+li{display:grid;grid-template-columns:52px 1fr;gap:10px;padding:11px 0;border-top:1px solid var(--line);font-size:15px}
+li:first-child{border-top:0}
+.tag{font:700 13px system-ui,sans-serif;text-align:center;border-radius:8px;padding:3px 0;align-self:start;white-space:nowrap}
+.CRITICAL .tag{background:var(--red);color:#fff}
+.WARNING .tag{background:var(--amb);color:#fff}
+.INFO .tag{color:var(--grn);border:1px solid var(--grn)}
+h2{font-size:17px;margin:0 0 8px}
+.mkt{display:grid;grid-template-columns:1fr 1fr;gap:10px 16px;font-size:15px}
+.mkt b{display:block;font-size:17px;font-variant-numeric:tabular-nums}
+.mkt span{color:var(--mute);font-size:13px}
+a{color:inherit}
+.btnlink{display:block;text-align:center;margin-top:14px;padding:12px;border:1px solid var(--line);border-radius:12px;text-decoration:none;font-weight:600}
+details{margin-top:16px}
+summary{cursor:pointer;color:var(--mute);padding:10px 0;min-height:44px}
+.recent button{display:block;width:100%;text-align:left;background:none;color:var(--ink);border-top:1px solid var(--line);border-radius:0;font:15px ui-monospace,Menlo,monospace;min-height:44px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.recent em{font-style:normal;font-weight:700;margin-right:8px}
+.fine{color:var(--mute);font-size:13px;margin-top:24px}
+.spin{display:inline-block;width:18px;height:18px;border:3px solid currentColor;border-right-color:transparent;border-radius:50%;animation:s .8s linear infinite;vertical-align:-3px;margin-right:8px}
+@keyframes s{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+  <h1>Rug check</h1>
+  <p class="sub">Paste a Solana token address to get a risk score with the reasons. Read-only: it never touches a wallet.</p>
+
+  <form id="f">
+    <input id="addr" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Token address, e.g. DezXAZ8z…B263" aria-label="Token address">
+    <button id="go" type="submit">Check token</button>
+  </form>
+
+  <div id="out" aria-live="polite"></div>
+
+  <details id="recentBox" hidden>
+    <summary>Recent checks</summary>
+    <div class="recent" id="recent"></div>
+  </details>
+
+  <details>
+    <summary>Settings: Helius key (recommended)</summary>
+    <p class="sub">The public Solana server often says "too many requests". Paste your free Helius mainnet RPC URL here. It's saved only in this browser, on this device.</p>
+    <form id="sf">
+      <input id="rpc" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://mainnet.helius-rpc.com/?api-key=…" aria-label="RPC URL">
+      <button type="submit" class="ghost">Save</button>
+    </form>
+    <p class="sub" id="rpcNote"></p>
+  </details>
+
+  <p class="fine">A low score means none of the known scam patterns were found. It does not mean safe, and it is not a buy signal. Only use money you can afford to lose. Data: Solana RPC, DexScreener, RugCheck.xyz.</p>
+</main>
+
+<script>
+// ---- Rug-check logic (same checks and points as rug_check.py) ----
+const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EHFLHQvxUC2Lwv5bJP8B";
+const PUBLIC_RPC = "https://api.mainnet-beta.solana.com";
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+function b58decode(text) {
+  let n = 0n;
+  for (const ch of text) {
+    const i = B58.indexOf(ch);
+    if (i < 0) throw new Error("bad character");
+    n = n * 58n + BigInt(i);
+  }
+  const out = [];
+  while (n > 0n) { out.unshift(Number(n & 255n)); n >>= 8n; }
+  let lead = 0;
+  while (lead < text.length && text[lead] === "1") lead++;
+  return new Uint8Array([...new Array(lead).fill(0), ...out]);
+}
+function isValidAddress(t) { try { return b58decode(t).length === 32; } catch { return false; } }
+
+const P = 2n ** 255n - 19n;
+function modpow(b, e, m) { let r = 1n; b %= m; while (e > 0n) { if (e & 1n) r = r * b % m; b = b * b % m; e >>= 1n; } return r; }
+const D = ((-121665n * modpow(121666n, P - 2n, P)) % P + P) % P;
+
+// Wallets are on the ed25519 curve; program-controlled accounts (pools, curves, lockers) are not.
+function isOnCurve(address) {
+  const raw = b58decode(address);
+  let y = 0n;
+  for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(raw[i]);
+  const sign = raw[31] >> 7;
+  y &= (1n << 255n) - 1n;
+  if (y >= P) return false;
+  const u = ((y * y - 1n) % P + P) % P;
+  const v = (D * y * y + 1n) % P;
+  const x2 = u * modpow(v, P - 2n, P) % P;
+  if (x2 === 0n) return sign === 0;
+  return modpow(x2, (P - 1n) / 2n, P) === 1n;
+}
+
+function makeReport() {
+  const r = { points: 0, findings: [] };
+  r.flag = (level, points, msg) => { r.points += points; r.findings.push({ level, points, msg }); };
+  r.note = (msg) => r.findings.push({ level: "INFO", points: 0, msg });
+  return r;
+}
+function scoreOf(r) { return Math.min(r.points, 100); }
+function verdictOf(s) {
+  if (s >= 75) return "Extreme risk";
+  if (s >= 50) return "High risk";
+  if (s >= 25) return "Medium risk";
+  return "Low risk";
+}
+const money = (n) => "$" + Math.round(n).toLocaleString("en-US");
+
+function checkTokenSettings(d, r) {
+  const acc = d.mintAccount, info = acc.data.parsed.info;
+  if (acc.owner !== TOKEN_PROGRAM && acc.owner !== TOKEN_2022_PROGRAM) {
+    r.flag("CRITICAL", 100, "This address isn't a normal token mint."); return;
+  }
+  if (info.mintAuthority) r.flag("CRITICAL", 30, "Mint authority is still active: the creator can print unlimited new tokens and dump them on you.");
+  else r.note("Mint authority revoked: no new tokens can be created.");
+  if (info.freezeAuthority) r.flag("CRITICAL", 30, "Freeze authority is still active: the creator can freeze your tokens so you can't sell (a honeypot).");
+  else r.note("Freeze authority revoked: nobody can freeze your tokens.");
+  for (const ext of info.extensions || []) {
+    const name = ext.extension, st = ext.state || {};
+    if (name === "permanentDelegate" && st.delegate) r.flag("CRITICAL", 40, "Permanent delegate: someone can move or burn tokens straight out of YOUR wallet.");
+    else if (name === "nonTransferable") r.flag("CRITICAL", 50, "Non-transferable token: you would never be able to sell it.");
+    else if (name === "pausableConfig") r.flag("CRITICAL", 30, "Pausable token: transfers (including your sell) can be switched off.");
+    else if (name === "defaultAccountState" && st.accountState === "frozen") r.flag("CRITICAL", 30, "New holders start frozen by default: a classic honeypot setup.");
+    else if (name === "transferHook" && st.programId) r.flag("WARNING", 20, "Transfer hook: custom code runs on every transfer and could block sells.");
+    else if (name === "transferFeeConfig") {
+      const fee = (st.newerTransferFee || {}).transferFeeBasisPoints || 0;
+      if (fee > 0) r.flag("WARNING", fee >= 500 ? 25 : 10, `Transfer tax of ${(fee / 100).toFixed(2)}% on every buy and sell.`);
+    }
+  }
+}
+
+function checkHolders(d, r) {
+  const supply = BigInt(d.mintAccount.data.parsed.info.supply || "0");
+  if (supply === 0n) { r.flag("WARNING", 10, "Token supply is zero, which is very unusual."); return; }
+  const wallets = []; let program = 0;
+  d.largest.forEach((h, i) => {
+    const share = Number(BigInt(h.amount) * 1000000n / supply) / 10000;
+    const acc = d.holderAccounts[i];
+    const owner = acc && acc.data && acc.data.parsed && acc.data.parsed.info ? acc.data.parsed.info.owner : null;
+    if (owner && !isOnCurve(owner)) program += share; else wallets.push(share);
+  });
+  wallets.sort((a, b) => b - a);
+  const top1 = wallets[0] || 0, top10 = wallets.slice(0, 10).reduce((a, b) => a + b, 0);
+  if (program) r.note(`${program.toFixed(1)}% sits in program-controlled accounts (liquidity pools, bonding curves or lockers). Not counted as whales.`);
+  if (top1 > 20) r.flag("CRITICAL", 20, `One wallet holds ${top1.toFixed(1)}% of the supply. It could crash the price on its own.`);
+  else if (top1 > 10) r.flag("WARNING", 10, `The biggest wallet holds ${top1.toFixed(1)}% of the supply.`);
+  if (top10 > 50) r.flag("CRITICAL", 20, `The top 10 wallets hold ${top10.toFixed(1)}% of the supply between them.`);
+  else if (top10 > 30) r.flag("WARNING", 10, `The top 10 wallets hold ${top10.toFixed(1)}% of the supply.`);
+  else r.note(`Top 10 wallets hold ${top10.toFixed(1)}%, which is reasonably spread out.`);
+}
+
+function bestPair(dex) {
+  const pairs = (Array.isArray(dex) ? dex : (dex && dex.pairs) || []).filter(Boolean);
+  if (!pairs.length) return null;
+  return pairs.reduce((a, b) => (((b.liquidity || {}).usd || 0) > ((a.liquidity || {}).usd || 0) ? b : a));
+}
+
+function checkMarket(d, r, nowSec) {
+  if (d.dex == null) { r.note("DexScreener didn't respond, so market checks were skipped."); return null; }
+  const pair = bestPair(d.dex);
+  if (!pair) { r.flag("WARNING", 25, "No trading pair found on any DEX: you couldn't easily sell even if you bought."); return null; }
+  const liq = (pair.liquidity || {}).usd || 0, mc = pair.marketCap || pair.fdv || 0;
+  if (liq < 5000) r.flag("CRITICAL", 20, `Liquidity is only ${money(liq)}. A $100 sell would move the price a lot.`);
+  else if (liq < 20000) r.flag("WARNING", 10, `Liquidity is thin at ${money(liq)}.`);
+  else r.note(`Liquidity: ${money(liq)}.`);
+  if (mc && liq && liq / mc < 0.02) r.flag("WARNING", 10, `Liquidity is under 2% of the ${money(mc)} market cap, so the price is easy to push around.`);
+  if (pair.pairCreatedAt) {
+    const hours = (nowSec - pair.pairCreatedAt / 1000) / 3600;
+    if (hours < 1) r.flag("WARNING", 15, `Brand new: trading started ${Math.round(hours * 60)} minutes ago. Most rugs happen in the first hours.`);
+    else if (hours < 24) r.flag("WARNING", 8, `Young token: ${hours.toFixed(1)} hours old.`);
+    else r.note(`Trading for ${(hours / 24).toFixed(1)} days.`);
+  }
+  const h1 = (pair.txns || {}).h1 || {}, buys = h1.buys || 0, sells = h1.sells || 0;
+  if (sells > 2 * Math.max(buys, 1) && sells >= 20) r.flag("WARNING", 10, `Heavy selling in the last hour: ${sells} sells vs ${buys} buys.`);
+  else if (buys || sells) r.note(`Last hour: ${buys} buys, ${sells} sells.`);
+  return pair;
+}
+
+function checkRugcheck(d, r) {
+  const rc = d.rugcheck;
+  if (!rc) { r.note("RugCheck.xyz didn't respond, so its second opinion was skipped."); return; }
+  const dangers = (rc.risks || []).filter((x) => x.level === "danger").slice(0, 2);
+  for (const x of dangers) r.flag("WARNING", 10, `RugCheck flags: ${x.name}${x.description ? " - " + x.description : ""}`);
+  if (rc.score_normalised != null) r.note(`RugCheck's own risk score: ${rc.score_normalised}/100 (higher = riskier).`);
+  if (rc.lpLockedPct != null) r.note(`RugCheck says ${Math.round(rc.lpLockedPct)}% of liquidity is locked or burned.`);
+}
+
+function analyse(d, nowSec) {
+  const r = makeReport();
+  checkTokenSettings(d, r);
+  checkHolders(d, r);
+  const pair = checkMarket(d, r, nowSec);
+  checkRugcheck(d, r);
+  return { report: r, pair };
+}
+
+// ---- Fetching (runs in the browser) ----
+async function rpc(url, method, params) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    if (res.status === 429) { await new Promise((ok) => setTimeout(ok, 2000 * (attempt + 1))); continue; }
+    if (!res.ok) throw new Error(`Solana RPC answered ${res.status}. Adding a free Helius key usually fixes this.`);
+    const data = await res.json();
+    if (data.error) throw new Error(`Solana RPC error: ${data.error.message}`);
+    return data.result;
+  }
+  throw new Error("The public Solana RPC keeps rate-limiting. Add a free Helius key in Settings.");
+}
+async function getJson(url) {
+  try { const res = await fetch(url, { headers: { Accept: "application/json" } }); return res.ok ? await res.json() : null; }
+  catch { return null; }
+}
+async function fetchAll(mint, rpcUrl) {
+  const acc = await rpc(rpcUrl, "getAccountInfo", [mint, { encoding: "jsonParsed" }]);
+  if (!acc || !acc.value) throw new Error("No account at that address. Is it the token (mint) address?");
+  if (!acc.value.data || !acc.value.data.parsed) throw new Error("That address isn't a token mint. Copy the token address, not a pair or wallet.");
+  const [largestRes, dex, rugcheck] = await Promise.all([
+    rpc(rpcUrl, "getTokenLargestAccounts", [mint]),
+    getJson(`https://api.dexscreener.com/token-pairs/v1/solana/${mint}`),
+    getJson(`https://api.rugcheck.xyz/v1/tokens/${mint}/report/summary`),
+  ]);
+  const largest = largestRes.value || [];
+  const holders = largest.length ? (await rpc(rpcUrl, "getMultipleAccounts", [largest.map((h) => h.address), { encoding: "jsonParsed" }])).value : [];
+  return { mintAccount: acc.value, largest, holderAccounts: holders, dex, rugcheck };
+}
+
+if (typeof module !== "undefined") module.exports = { b58decode, isValidAddress, isOnCurve, analyse, scoreOf, verdictOf };
+
+</script>
+<script>
+{
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  };
+  const colourFor = (s) => (s >= 50 ? "var(--red)" : s >= 25 ? "var(--amb)" : "var(--grn)");
+  const TAGS = { CRITICAL: "!!", WARNING: "!", INFO: "ok" };
+  const ORDER = { CRITICAL: 0, WARNING: 1, INFO: 2 };
+
+  function rpcUrl() { return store.get("rpc", "") || PUBLIC_RPC; }
+  function showRpcNote() { $("rpcNote").textContent = store.get("rpc", "") ? "Using your saved RPC." : "Using the public Solana RPC."; }
+
+  function renderRecent() {
+    const list = store.get("recent", []);
+    $("recentBox").hidden = !list.length;
+    $("recent").innerHTML = list.map((x, i) =>
+      `<button type="button" data-i="${i}"><em style="color:${colourFor(x.score)}">${x.score}</em>${esc(x.name || "")} ${esc(x.mint)}</button>`).join("");
+  }
+  $("recent").addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    const x = store.get("recent", [])[+b.dataset.i]; if (!x) return;
+    $("addr").value = x.mint; run(x.mint);
+  });
+
+  function render(mint, report, pair) {
+    const score = scoreOf(report), colour = colourFor(score);
+    const items = report.findings.slice().sort((a, b) => ORDER[a.level] - ORDER[b.level]).map((f) =>
+      `<li class="${f.level}"><span class="tag">${f.points ? "+" + f.points : TAGS[f.level]}</span><span>${esc(f.msg)}</span></li>`).join("");
+    let market = "";
+    if (pair) {
+      const base = pair.baseToken || {};
+      const fmt = (n) => (n == null ? "–" : "$" + Number(n).toLocaleString("en-US", { maximumFractionDigits: n < 1 ? 8 : 0 }));
+      const pc = (pair.priceChange || {}).h24;
+      market = `<div class="card"><h2>${esc(base.name || "Market")} ${base.symbol ? "(" + esc(base.symbol) + ")" : ""}</h2>
+        <div class="mkt">
+          <div><span>Price</span><b>${fmt(pair.priceUsd != null ? +pair.priceUsd : null)}</b></div>
+          <div><span>24h change</span><b>${pc == null ? "–" : (pc > 0 ? "+" : "") + esc(pc) + "%"}</b></div>
+          <div><span>Liquidity</span><b>${fmt((pair.liquidity || {}).usd)}</b></div>
+          <div><span>Market cap</span><b>${fmt(pair.marketCap || pair.fdv)}</b></div>
+        </div>
+        ${pair.url && /^https:\/\//.test(pair.url) ? `<a class="btnlink" href="${esc(pair.url)}" target="_blank" rel="noopener">Open on DexScreener (${esc(pair.dexId || "")})</a>` : ""}</div>`;
+    }
+    $("out").innerHTML = `<div class="card">
+        <div class="score"><div class="num" style="color:${colour}">${score}<small>/100</small></div>
+          <div><div class="verdict" style="color:${colour}">${verdictOf(score)}</div><div class="sub" style="margin:0">${score < 25 ? "Fewer red flags, still not safe" : "Read the reasons below"}</div></div></div>
+        <div class="bar"><i style="width:${Math.max(score, 2)}%;background:${colour}"></i></div>
+      </div>
+      ${market}
+      <div class="card"><h2>Why</h2><ul>${items}</ul></div>`;
+    const name = pair && pair.baseToken ? pair.baseToken.symbol : "";
+    const recent = store.get("recent", []).filter((x) => x.mint !== mint);
+    recent.unshift({ mint, score, name });
+    store.set("recent", recent.slice(0, 15));
+    renderRecent();
+  }
+
+  async function run(mint) {
+    mint = mint.trim();
+    if (!isValidAddress(mint)) {
+      $("out").innerHTML = `<div class="card err">That doesn't look like a Solana token address. It should be 32–44 letters and numbers, with no 0x at the start.</div>`;
+      return;
+    }
+    $("go").disabled = true;
+    $("go").innerHTML = `<span class="spin" aria-hidden="true"></span>Checking…`;
+    try {
+      const data = await fetchAll(mint, rpcUrl());
+      const { report, pair } = analyse(data, Date.now() / 1000);
+      render(mint, report, pair);
+      history.replaceState(null, "", "?t=" + mint);
+    } catch (e) {
+      const msg = e instanceof TypeError ? "Couldn't reach the Solana server. Check your connection, or add a Helius key in Settings." : e.message;
+      $("out").innerHTML = `<div class="card err">${esc(msg)}</div>`;
+    } finally {
+      $("go").disabled = false;
+      $("go").textContent = "Check token";
+    }
+  }
+
+  $("f").addEventListener("submit", (e) => { e.preventDefault(); run($("addr").value); });
+  $("sf").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const v = $("rpc").value.trim();
+    if (v && !/^https:\/\//.test(v)) { $("rpcNote").textContent = "That should start with https://"; return; }
+    store.set("rpc", v); showRpcNote();
+  });
+
+  $("rpc").value = store.get("rpc", "");
+  showRpcNote();
+  renderRecent();
+  const fromLink = new URLSearchParams(location.search).get("t");
+  if (fromLink) { $("addr").value = fromLink; run(fromLink); }
+}
+</script>
+</body>
+</html>
