@@ -194,23 +194,35 @@ const TRUSTED_QUOTES = new Set([
   "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",  // USDC
 ]);
 const liqOf = (p) => (p.liquidity || {}).usd || 0;
-function bestPair(dex, mint) {
+// A broken pool can report a wildly wrong price, which also inflates its "liquidity".
+// So: take the median price across trusted pools, drop pools more than 2x away from it,
+// then pick the deepest of the pools that agree with each other.
+function consistentPairs(dex, mint) {
   const pairs = (Array.isArray(dex) ? dex : (dex && dex.pairs) || []).filter(Boolean);
-  if (!pairs.length) return null;
+  if (!pairs.length) return [];
   const trusted = pairs.filter((p) => (!mint || (p.baseToken || {}).address === mint) && TRUSTED_QUOTES.has((p.quoteToken || {}).address));
   const pool = trusted.length ? trusted : pairs;
-  return pool.reduce((a, b) => (liqOf(b) > liqOf(a) ? b : a));
+  const priced = pool.filter((p) => Number(p.priceUsd) > 0);
+  if (priced.length < 2) return pool;
+  const prices = priced.map((p) => Number(p.priceUsd)).sort((a, b) => a - b);
+  const median = prices[Math.floor((prices.length - 1) / 2)];  // lower middle: bad prices are usually inflated
+  return priced.filter((p) => Number(p.priceUsd) <= median * 2 && Number(p.priceUsd) >= median / 2);
+}
+function bestPair(dex, mint) {
+  const ok = consistentPairs(dex, mint);
+  return ok.length ? ok.reduce((a, b) => (liqOf(b) > liqOf(a) ? b : a)) : null;
 }
 
 function checkMarket(d, r, nowSec) {
   if (d.dex == null) { r.note("DexScreener didn't respond, so market checks were skipped."); return null; }
   const pair = bestPair(d.dex, d.mint);
+  const totalLiq = consistentPairs(d.dex, d.mint).reduce((s, p) => s + liqOf(p), 0);
   if (!pair) { r.flag("WARNING", 25, "No trading pair found on any DEX: you couldn't easily sell even if you bought."); return null; }
-  const liq = (pair.liquidity || {}).usd || 0, mc = pair.marketCap || pair.fdv || 0;
+  const liq = totalLiq, mc = pair.marketCap || pair.fdv || 0;
   if (liq < 5000) r.flag("CRITICAL", 20, `Liquidity is only ${money(liq)}. A $100 sell would move the price a lot.`);
   else if (liq < 20000) r.flag("WARNING", 10, `Liquidity is thin at ${money(liq)}.`);
   else r.note(`Liquidity: ${money(liq)}.`);
-  if (mc && liq && liq / mc < 0.02) r.flag("WARNING", 10, `Liquidity is under 2% of the ${money(mc)} market cap, so the price is easy to push around.`);
+  if (mc && liq && liq < 1000000 && liq / mc < 0.02) r.flag("WARNING", 10, `Liquidity is under 2% of the ${money(mc)} market cap, so the price is easy to push around.`);
   if (pair.pairCreatedAt) {
     const hours = (nowSec - pair.pairCreatedAt / 1000) / 3600;
     if (hours < 1) r.flag("WARNING", 15, `Brand new: trading started ${Math.round(hours * 60)} minutes ago. Most rugs happen in the first hours.`);
