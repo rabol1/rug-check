@@ -54,6 +54,8 @@ summary{cursor:pointer;color:var(--mute);padding:10px 0;min-height:44px}
   <h1>Rug check</h1>
   <p class="sub">Paste a Solana token address to get a risk score with the reasons. Read-only: it never touches a wallet.</p>
 
+  <div id="nojs" class="card err">The page's code isn't running, so the buttons won't work. This happens when the file is opened in a preview (the Claude app, Files or Downloads). Open it from its web address instead: https://YOUR-USERNAME.github.io/rug-check/ (steps 2-4 of the setup).</div>
+
   <form id="f">
     <input id="addr" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Token address, e.g. DezXAZ8z…B263" aria-label="Token address">
     <button id="go" type="submit">Check token</button>
@@ -79,6 +81,13 @@ summary{cursor:pointer;color:var(--mute);padding:10px 0;min-height:44px}
   <p class="fine">A low score means none of the known scam patterns were found. It does not mean safe, and it is not a buy signal. Only use money you can afford to lose. Data: Solana RPC, DexScreener, RugCheck.xyz.</p>
 </main>
 
+<script>
+window.addEventListener("error", function (e) {
+  var o = document.getElementById("out");
+  if (o) o.innerHTML = '<div class="card err">Something broke: ' + String(e.message).replace(/</g, "&lt;") + '. Screenshot this for Claude.</div>';
+});
+document.getElementById("nojs").hidden = true;
+</script>
 <script>
 // ---- Rug-check logic (same checks and points as rug_check.py) ----
 const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -178,15 +187,24 @@ function checkHolders(d, r) {
   else r.note(`Top 10 wallets hold ${top10.toFixed(1)}%, which is reasonably spread out.`);
 }
 
-function bestPair(dex) {
+// Only trust pools where this token trades against SOL or USDC. Scam and junk pools
+// (odd quote tokens, fake prices) are skipped unless nothing else exists.
+const TRUSTED_QUOTES = new Set([
+  "So11111111111111111111111111111111111111112",   // wrapped SOL
+  "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",  // USDC
+]);
+const liqOf = (p) => (p.liquidity || {}).usd || 0;
+function bestPair(dex, mint) {
   const pairs = (Array.isArray(dex) ? dex : (dex && dex.pairs) || []).filter(Boolean);
   if (!pairs.length) return null;
-  return pairs.reduce((a, b) => (((b.liquidity || {}).usd || 0) > ((a.liquidity || {}).usd || 0) ? b : a));
+  const trusted = pairs.filter((p) => (!mint || (p.baseToken || {}).address === mint) && TRUSTED_QUOTES.has((p.quoteToken || {}).address));
+  const pool = trusted.length ? trusted : pairs;
+  return pool.reduce((a, b) => (liqOf(b) > liqOf(a) ? b : a));
 }
 
 function checkMarket(d, r, nowSec) {
   if (d.dex == null) { r.note("DexScreener didn't respond, so market checks were skipped."); return null; }
-  const pair = bestPair(d.dex);
+  const pair = bestPair(d.dex, d.mint);
   if (!pair) { r.flag("WARNING", 25, "No trading pair found on any DEX: you couldn't easily sell even if you bought."); return null; }
   const liq = (pair.liquidity || {}).usd || 0, mc = pair.marketCap || pair.fdv || 0;
   if (liq < 5000) r.flag("CRITICAL", 20, `Liquidity is only ${money(liq)}. A $100 sell would move the price a lot.`);
@@ -229,7 +247,14 @@ async function rpc(url, method, params) {
     const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
     if (res.status === 429) { await new Promise((ok) => setTimeout(ok, 2000 * (attempt + 1))); continue; }
-    if (!res.ok) throw new Error(`Solana RPC answered ${res.status}. Adding a free Helius key usually fixes this.`);
+    if (!res.ok) {
+      let detail = "";
+      try { detail = (await res.text()).slice(0, 160); } catch {}
+      const host = new URL(url).host;
+      const hint = host.includes("helius") ? "Your Helius key was used but refused. Check it was copied in full, and that the key has no domain or IP restrictions in the Helius dashboard."
+        : "This is the public Solana server, so your Helius key isn't saved yet: paste it in Settings and tap Save.";
+      throw new Error(`${host} answered ${res.status}. ${hint}${detail ? " Server said: " + detail : ""}`);
+    }
     const data = await res.json();
     if (data.error) throw new Error(`Solana RPC error: ${data.error.message}`);
     return data.result;
@@ -251,10 +276,10 @@ async function fetchAll(mint, rpcUrl) {
   ]);
   const largest = largestRes.value || [];
   const holders = largest.length ? (await rpc(rpcUrl, "getMultipleAccounts", [largest.map((h) => h.address), { encoding: "jsonParsed" }])).value : [];
-  return { mintAccount: acc.value, largest, holderAccounts: holders, dex, rugcheck };
+  return { mint, mintAccount: acc.value, largest, holderAccounts: holders, dex, rugcheck };
 }
 
-if (typeof module !== "undefined") module.exports = { b58decode, isValidAddress, isOnCurve, analyse, scoreOf, verdictOf };
+if (typeof module !== "undefined") module.exports = { bestPair, b58decode, isValidAddress, isOnCurve, analyse, scoreOf, verdictOf };
 
 </script>
 <script>
@@ -270,7 +295,7 @@ if (typeof module !== "undefined") module.exports = { b58decode, isValidAddress,
   const ORDER = { CRITICAL: 0, WARNING: 1, INFO: 2 };
 
   function rpcUrl() { return store.get("rpc", "") || PUBLIC_RPC; }
-  function showRpcNote() { $("rpcNote").textContent = store.get("rpc", "") ? "Using your saved RPC." : "Using the public Solana RPC."; }
+  function showRpcNote() { $("rpcNote").textContent = store.get("rpc", "") ? "Saved. Using your Helius RPC." : "Not saved yet: using the public Solana RPC."; }
 
   function renderRecent() {
     const list = store.get("recent", []);
@@ -343,7 +368,7 @@ if (typeof module !== "undefined") module.exports = { b58decode, isValidAddress,
     e.preventDefault();
     const v = $("rpc").value.trim();
     if (v && !/^https:\/\//.test(v)) { $("rpcNote").textContent = "That should start with https://"; return; }
-    store.set("rpc", v); showRpcNote();
+    store.set("rpc", v); showRpcNote(); $("out").innerHTML = "";
   });
 
   $("rpc").value = store.get("rpc", "");
