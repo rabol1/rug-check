@@ -7,13 +7,15 @@ Runs 24/7 on your server. It:
      moving to a real DEX) via PumpPortal's free live feed.
   2. Waits a few minutes, then rug-checks each one with rug_check.py.
   3. Scores its momentum (buy pressure, volume, price direction).
-  4. Sends a Telegram alert for coins that pass both filters.
+  4. Sends a Telegram alert for coins that pass both filters, and opens a
+     pretend $100 paper trade on each (take-profit / stop-loss / time limit).
   5. Logs every coin it checked to checked.csv (used for paper trading later).
 
 Commands:
     python scanner.py                 # run the scanner
     python scanner.py --find-chat-id  # one-off: find your Telegram chat id
     python scanner.py --test-alert    # one-off: send yourself a test message
+    python scanner.py --paper-report  # how the pretend trades have done
 
 Settings live in the .env file next to this script (see README). Nothing here
 can buy, sell or touch a wallet. Just for fun, not financial advice.
@@ -69,8 +71,19 @@ MIN_LIQUIDITY_USD = setting("MIN_LIQUIDITY_USD", 15000, float)
 CHECK_DELAYS = [int(x) for x in setting("CHECK_DELAYS_SECONDS", "180,900").split(",")]
 SUMMARY_EVERY_HOURS = setting("SUMMARY_EVERY_HOURS", 24, float)
 
+# Paper trading: a pretend $100 on every alert, sold at take-profit, stop-loss or time limit
+PAPER_TP = setting("PAPER_TAKE_PROFIT_PCT", 100, float)
+PAPER_SL = setting("PAPER_STOP_LOSS_PCT", 50, float)
+PAPER_MAX_HOLD_MIN = setting("PAPER_MAX_HOLD_MINUTES", 60, float)
+PAPER_POLL_SECONDS = setting("PAPER_POLL_SECONDS", 20, float)
+PAPER_COST_PCT = setting("PAPER_COST_PCT", 2, float)   # rough fees + slippage for a buy and a sell
+PAPER_STAKE = 100
+# Extra take-profit/stop-loss pairs tested silently on the same price moves
+SHADOW_STRATEGIES = setting("PAPER_SHADOW_STRATEGIES", "25/15,50/25,50/50,200/50,300/75")
+
 FEED_URL = "wss://pumpportal.fun/api/data" + (f"?api-key={PUMPPORTAL_KEY}" if PUMPPORTAL_KEY else "")
 LOG_FILE = os.path.join(HERE, "checked.csv")
+PAPER_FILE = os.path.join(HERE, "paper_trades.csv")
 
 
 def log(msg):
@@ -221,6 +234,122 @@ def log_row(mint, symbol, stage, report, pair, mom, alerted):
 
 
 # ---------------------------------------------------------------------------
+# Paper trading: pretend money only. Nothing is ever bought or sold.
+# ---------------------------------------------------------------------------
+
+def strategies():
+    """[(name, take_profit_pct, stop_loss_pct)], your main one first."""
+    out = [("main", PAPER_TP, PAPER_SL)]
+    for item in SHADOW_STRATEGIES.split(","):
+        if "/" in item:
+            tp, sl = item.strip().split("/")
+            name = f"+{float(tp):g}/-{float(sl):g}"
+            if (float(tp), float(sl)) != (PAPER_TP, PAPER_SL):
+                out.append((name, float(tp), float(sl)))
+    return out
+
+
+def price_now(mint):
+    """(price, liquidity) right now, or None if DexScreener didn't answer."""
+    try:
+        r = requests.get(rc.DEXSCREENER_URL.format(mint=mint), timeout=10)
+        if r.status_code != 200:
+            return None
+        pair = rc.best_pair(r.json(), mint)
+    except (requests.RequestException, ValueError):
+        return None
+    if not pair:
+        return (0.0, 0.0)
+    return (float(pair.get("priceUsd") or 0), ((pair.get("liquidity") or {}).get("usd") or 0))
+
+
+def paper_log(row):
+    new = not os.path.exists(PAPER_FILE)
+    with open(PAPER_FILE, "a", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["closed_utc", "mint", "symbol", "strategy", "entry_price", "exit_price",
+                        "reason", "minutes_held", "peak_pct", "pnl_pct_after_costs"])
+        w.writerow(row)
+
+
+def paper_totals(strategy="main"):
+    """(trades, wins, total $ profit) for one strategy, from the log."""
+    if not os.path.exists(PAPER_FILE):
+        return 0, 0, 0.0
+    with open(PAPER_FILE) as f:
+        rows = [r for r in csv.DictReader(f) if r["strategy"] == strategy]
+    pnl = [float(r["pnl_pct_after_costs"]) for r in rows]
+    return len(rows), sum(1 for x in pnl if x > 0), sum(PAPER_STAKE * x / 100 for x in pnl)
+
+
+class PaperTrade:
+    def __init__(self, mint, symbol, entry_price):
+        self.mint, self.symbol, self.entry = mint, symbol or mint[:6], entry_price
+        self.start = time.time()
+        self.peak = 0.0
+        self.open = {name: (tp, sl) for name, tp, sl in strategies()}
+
+    def close(self, name, change_pct, exit_price, reason):
+        self.open.pop(name, None)
+        held = (time.time() - self.start) / 60
+        pnl = max(change_pct - PAPER_COST_PCT, -100)
+        paper_log([datetime.now(timezone.utc).isoformat(timespec="seconds"), self.mint, self.symbol, name,
+                   self.entry, exit_price, reason, round(held, 1), round(self.peak, 1), round(pnl, 1)])
+        if name == "main":
+            n, wins, total = paper_totals()
+            emoji = "🟢" if pnl > 0 else "🔴"
+            log(f"  Paper trade {self.symbol}: {reason} {pnl:+.0f}%")
+            send(f"{emoji} <b>Paper trade closed: {html.escape(self.symbol)}</b>\n"
+                 f"{html.escape(reason)} after {held:.0f} min: <b>{pnl:+.0f}%</b> "
+                 f"(${PAPER_STAKE} → ${PAPER_STAKE * (1 + pnl / 100):,.0f})\n"
+                 f"Peak while held: {self.peak:+.0f}%\n"
+                 f"Running total: {n} trades, {wins} wins, <b>{'+' if total >= 0 else '-'}${abs(total):,.0f}</b>\n"
+                 f"<i>Pretend money. Includes ~{PAPER_COST_PCT:g}% est. costs.</i>")
+
+    async def run(self):
+        if self.entry <= 0:
+            return
+        log(f"  Paper buy {self.symbol} at ${self.entry:.10g}")
+        missing = 0
+        while self.open:
+            await asyncio.sleep(PAPER_POLL_SECONDS)
+            quote = await asyncio.to_thread(price_now, self.mint)
+            if quote is None:
+                continue  # DexScreener hiccup: just try again next time
+            price, liquidity = quote
+            if price <= 0 or liquidity < 1000:
+                missing += 1
+                if missing >= 3:  # market gone for a minute: treat as rugged
+                    for name in list(self.open):
+                        self.close(name, -100, 0, "Rugged / no market")
+                continue
+            missing = 0
+            change = (price / self.entry - 1) * 100
+            self.peak = max(self.peak, change)
+            for name, (tp, sl) in list(self.open.items()):
+                if change >= tp:
+                    self.close(name, change, price, f"Take-profit +{tp:g}%")
+                elif change <= -sl:
+                    self.close(name, change, price, f"Stop-loss -{sl:g}%")
+            if self.open and time.time() - self.start >= PAPER_MAX_HOLD_MIN * 60:
+                for name in list(self.open):
+                    self.close(name, change, price, f"Time limit {PAPER_MAX_HOLD_MIN:g} min")
+
+
+def paper_report():
+    if not os.path.exists(PAPER_FILE):
+        print("No paper trades closed yet.")
+        return
+    print(f"{'STRATEGY':<11}{'TRADES':>7}{'WINS':>6}{'P/L $':>9}")
+    for name, tp, sl in strategies():
+        n, wins, total = paper_totals(name)
+        label = "YOURS" if name == "main" else name
+        print(f"{label:<11}{n:>7}{wins:>6}{total:>+9,.0f}")
+    print(f"YOURS = +{PAPER_TP:g}% / -{PAPER_SL:g}%. ${PAPER_STAKE} per trade, ~{PAPER_COST_PCT:g}% costs.")
+
+
+# ---------------------------------------------------------------------------
 # The main loop
 # ---------------------------------------------------------------------------
 
@@ -269,6 +398,8 @@ class Scanner:
                 self.alerted.add(mint)
                 self.stats["alerts"] += 1
                 send(format_alert(mint, name, symbol, report, pair, mom, mom_why))
+                entry = float(pair.get("priceUsd") or 0)
+                asyncio.create_task(PaperTrade(mint, symbol, entry).run())
                 return
             if report.score >= 75:
                 return  # clearly a scam: don't waste another check
@@ -309,6 +440,8 @@ class Scanner:
 def main():
     if "--find-chat-id" in sys.argv:
         find_chat_id()
+    elif "--paper-report" in sys.argv:
+        paper_report()
     elif "--test-alert" in sys.argv:
         send("👋 Test alert from your memecoin scanner. If you can read this, alerts work.")
         print("Sent (check Telegram)." if BOT_TOKEN and CHAT_ID else "Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env first.")
